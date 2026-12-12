@@ -157,7 +157,6 @@
     <div class="pb-body">
       <aside class="pb-files">
         <div class="section-head">
-          <h2 id="pb-files-title">Recordings</h2>
           <div class="seg pb-tabs" role="group" aria-label="List">
             <button id="pb-tab-files" aria-pressed="true">Clips</button>
             <button id="pb-tab-events" aria-pressed="false">Events</button>
@@ -165,6 +164,12 @@
           <button class="icon-btn" id="pb-list-thumbs" aria-pressed="false" title="Show thumbnails" aria-label="Show thumbnails in the list">
             <svg viewBox="0 0 24 24"><rect x="3" y="5" width="7" height="5" rx="1"/><rect x="3" y="14" width="7" height="5" rx="1"/><path d="M13 7.5h8M13 16.5h8"/></svg>
           </button>
+        </div>
+        <h2 id="pb-files-title">Recordings</h2>
+        <div class="pb-batch" id="pb-batch" hidden>
+          <label><input id="pb-all" type="checkbox" aria-label="Select all available clips for this camera and day"> Select all</label>
+          <button id="pb-delete" disabled>Delete selected</button>
+          <span id="pb-selection" role="status"></span>
         </div>
         <ul class="pb-file-list" id="pb-file-list"></ul>
         <select id="pb-event-cam" aria-label="Events from camera" hidden><option value="">All cameras</option></select>

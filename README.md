@@ -63,6 +63,12 @@ still frame to the snapshot folder, show in folder, delete, and a Thumbnails vie
 (preview frames cached in `.thumbs\`). A scrubber under the player shows the position in the open recording and
 the In/Out range; the wheel zooms into the picture (up to 8x, drag to pan); the recordings list can show
 thumbnails. Live streams pause while it's open.
+
+In **Local storage → Clips**, check individual recordings or use **Select all** for the displayed camera and day.
+Review the count and size, then choose **Delete selected** and confirm. Deletion permanently removes whole files,
+including any portion recorded across midnight. The newest clip stays unavailable while its camera is recording.
+If a file changes before deletion, it is skipped. Unchanged clips that failed to delete stay selected for retry.
+
 Playback's **Recordings from** selector switches between **Local storage** and **Camera SD card**.
 For Camera SD, choose a saved camera and a date; select a recording to download it into the app's playback cache and play it.
 **Make default** saves the selected source for future visits and app restarts; App settings also has a **Default playback source** choice.
@@ -128,7 +134,7 @@ right-click menu has Show, Pause recording (stops manual and scheduled recording
 
 Reboot a saved camera and time its reconnect: `cargo run --example reboot_check -- "<device name>"`.
 
-Current version: **0.4.22**.
+Current version: **0.4.23**.
 
 Next phases toward parity with the official client:
 1. Optical auto-focus; AI detection sensitivity and AI zones (Argus 4 Pro refuses those messages)

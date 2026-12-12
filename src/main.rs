@@ -938,12 +938,12 @@ fn allow_asset(handle: &tauri::AppHandle, file: &Path) {
 }
 
 #[tauri::command(async)]
-fn delete_recording(name: String) -> Result<(), String> {
-    let dir = prefs::get().record_dir;
-    let path = recordings::resolve(&dir, &name)?;
-    std::fs::remove_file(&path).map_err(|e| format!("can't delete {name}: {e}"))?;
-    let _ = std::fs::remove_file(recordings::thumb_dir(&dir).join(name).with_extension("jpg"));
-    Ok(())
+fn delete_recordings(dir: PathBuf, files: Vec<recordings::File>) -> Result<HashMap<String, String>, String> {
+    let current = prefs::get().record_dir;
+    if dir != current {
+        return Err("Recording folder changed. Review the new list before deleting.".into());
+    }
+    Ok(recordings::delete(&current, files))
 }
 
 #[tauri::command]
@@ -1118,7 +1118,7 @@ fn main() {
             camera_pages, camera_settings, save_camera_settings, sync_camera_time, reboot_camera, camera_test,
             camera_snapshot,
             get_prefs, save_prefs, pick_folder, add_found, motion_events,
-            set_playback_default, sd_recordings, sd_recording_start, sd_recording_progress, sd_thumb, camera_users, camera_user_add, camera_user_password, camera_user_delete, set_live_paused, list_recordings, delete_recording, reveal_recording, reveal_clip, reconnect, pause_recording, export_clip, recording_still, recording_thumb
+            set_playback_default, sd_recordings, sd_recording_start, sd_recording_progress, sd_thumb, camera_users, camera_user_add, camera_user_password, camera_user_delete, set_live_paused, list_recordings, delete_recordings, reveal_recording, reveal_clip, reconnect, pause_recording, export_clip, recording_still, recording_thumb
         ])
         .setup(|app| {
             let _ = events::APP.set(app.handle().clone());

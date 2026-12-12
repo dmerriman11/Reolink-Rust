@@ -1761,14 +1761,20 @@ const sdTypeLabel = (types) => types.split(",").filter(Boolean).map((t) => SD_TY
 const camLabel = (cam) => state.devices.find((d) => safeName(d.name) === cam)?.name ?? cam.replace(/_/g, " ");
 const dayOf = (t) => new Date(t).setHours(0, 0, 0, 0);
 const addDays = (t, n) => { const d = new Date(t); d.setDate(d.getDate() + n); return d.getTime(); };
-const fmtTime = (t, secs = true) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: secs ? "2-digit" : undefined, hourCycle: "h23" });
-const fmtDay = (t) => new Date(t).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+const clockFormat = (second) => new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", second, hourCycle: "h23" });
+const shortTime = clockFormat(), fullTime = clockFormat("2-digit");
+const dayFormat = new Intl.DateTimeFormat([], { weekday: "short", month: "short", day: "numeric" });
+const fmtTime = (t, secs = true) => (secs ? fullTime : shortTime).format(t);
+const fmtDay = (t) => dayFormat.format(t);
 const fmtBytes = (b) => b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(0.1, b / 1e6).toFixed(1)} MB`;
 const fmtDur = (ms) => { const s = Math.round(ms / SEC); return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`; };
 const isoDay = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 const playTime = () => PB.cur ? PB.cur.start + video.currentTime * SEC : null;
 const camFiles = (cam) => PB.byCam.get(cam) ?? [];
-const dayFiles = (cam) => camFiles(cam).filter((f) => f.end > PB.day && f.start < addDays(PB.day, 1));
+function dayFiles(cam = null) {
+  const end = addDays(PB.day, 1);
+  return (cam == null ? PB.files : camFiles(cam)).filter((f) => f.end > PB.day && f.start < end);
+}
 
 function fileSrc(name, dir = PB.dir) {
   const sep = dir.includes("\\") ? "\\" : "/";
@@ -1782,32 +1788,41 @@ function parseFile(f) {
   const [, cam, y, mo, d, h, mi, s] = m;
   const start = new Date(+y, mo - 1, +d, +h, +mi, +s).getTime();
   // A finished segment was last written when it closed; the player corrects this once the file loads.
-  return { name: f.name, cam, start, end: Math.max(start + SEC, f.modified), size: f.size };
+  return { name: f.name, cam, start, end: Math.max(start + SEC, f.modified), size: f.size, modified: f.modified };
 }
 
 async function loadRecordings() {
   if (!PB.on) return;
   loadEvents();
   if (PB.source === "sd") return loadSdRecordings();
+  if (deleting) return;
   const generation = PB.generation;
   let res;
   try { res = await invoke("list_recordings"); } catch { return; }
   if (PB.source !== "local" || generation !== PB.generation || !PB.on) return;
   // The 10 s refresh usually finds nothing new: then there's nothing to reparse or redraw.
   const listing = res.dir + "\n" + res.files.map((f) => `${f.name}/${f.size}/${f.modified}`).join("\n");
-  if (PB.opened && listing === PB.listing) return;
+  if (PB.opened && listing === PB.listing) {
+    if (activeClip() !== listedActive) renderFiles();
+    return;
+  }
   PB.listing = listing;
+  const old = new Map(PB.dir === res.dir ? PB.files.map((f) => [f.name, f]) : []);
   PB.dir = res.dir;
-  const old = new Map(PB.files.map((f) => [f.name, f]));
   PB.files = res.files.map(parseFile).filter(Boolean).map((f) => {
     const o = old.get(f.name);
-    return o && o.size === f.size ? o : f; // keep the object (and its measured length) while the file is unchanged
+    return o && o.size === f.size && o.modified === f.modified ? o : f; // keep the object (and its measured length) while the file is unchanged
   }).sort((a, b) => a.start - b.start);
+  const hadCamera = PB.byCam.has(PB.cam);
   PB.byCam = new Map(); // each camera's list stays in start order
   for (const f of PB.files) PB.byCam.get(f.cam)?.push(f) ?? PB.byCam.set(f.cam, [f]);
   PB.days = new Map(); // day -> recordings starting that day, in day order
-  for (const f of PB.files) PB.days.set(dayOf(f.start), (PB.days.get(dayOf(f.start)) ?? 0) + 1);
+  for (const f of PB.files) {
+    const day = dayOf(f.start);
+    PB.days.set(day, (PB.days.get(day) ?? 0) + 1);
+  }
   PB.cams = [...PB.byCam.keys()].sort((a, b) => camLabel(a).localeCompare(camLabel(b)));
+  if (hadCamera && !PB.byCam.has(PB.cam)) PB.cam = dayFiles().at(-1)?.cam ?? PB.files.at(-1)?.cam ?? null;
   if (PB.cur) PB.cur = PB.files.find((f) => f.name === PB.cur.name) || PB.cur;
   if (!PB.opened) {
     PB.opened = true;
@@ -1858,15 +1873,16 @@ function showMsg(text) { $("#pb-msg").textContent = text; $("#pb-msg").hidden = 
 function renderPlayback() {
   if (!PB.on) return;
   $("#pb-day").value = isoDay(PB.day);
-  const today = PB.cams.flatMap(dayFiles);
+  const today = dayFiles();
   $("#pb-summary").textContent = today.length ? `${today.length} recording${today.length > 1 ? "s" : ""}${PB.source === "sd" ? " · Camera SD" : ` · ${fmtBytes(today.reduce((n, f) => n + f.size, 0))}`}` : "No recordings this day";
   $("#pb-cam").textContent = PB.cur ? camLabel(PB.cur.cam) : "";
   $("#pb-export").disabled = PB.source === "sd" || exporting || !(PB.cur && PB.mark[0] != null && PB.mark[1] > PB.mark[0]);
-  document.querySelector('[data-act="still"]').disabled = PB.source === "sd";
+  for (const action of ["in", "out", "still"]) document.querySelector(`[data-act="${action}"]`).disabled = PB.source === "sd" || !PB.cur;
+  $("#pb-latest").disabled = !PB.files.length;
   renderDays();
   renderClip();
   renderFiles();
-  renderGrid();
+  renderGrid(today);
   renderTimeline();
   tick();
 }
@@ -1908,8 +1924,8 @@ function secondsInto(f, value) {
 let exporting = false;
 function renderClip() {
   const f = PB.cur, row = $("#pb-clip");
-  row.hidden = !f;
-  if (!f) return;
+  row.hidden = !f || PB.source === "sd";
+  if (row.hidden) return;
   const [a, b] = PB.mark;
   for (const [id, v] of [["#pb-in", a], ["#pb-out", b]]) {
     const input = $(id);
@@ -1945,8 +1961,8 @@ async function exportClip(f) {
 // Thumbnails are made by ffmpeg on demand (cached on disk by the backend), a few at a time as cards scroll into view.
 const thumbs = new Map(); // "<name>|<size>" -> image src, or null when the file has no frame yet
 const thumbQueue = [];
-let thumbsBusy = 0;
-const thumbKey = (f) => `${f.name}|${f.size}`; // a growing file gets another try once it changes
+const pendingThumbs = new Map(); // one ffmpeg job per file, shared by the list, grid and live strip
+const thumbKey = (f) => `${f.name}|${f.size}|${f.modified}`; // a growing file gets another try once it changes
 // One per view (grid, sidebar list), so rebuilding one doesn't drop the other's pending thumbnails.
 const thumbWatcher = () => {
   const o = new IntersectionObserver((entries) => {
@@ -1971,15 +1987,20 @@ function watchThumb(card, observer) {
 }
 
 function pumpThumbs() {
-  while (thumbsBusy < 3 && thumbQueue.length) {
+  while (pendingThumbs.size < 3 && thumbQueue.length) {
     const card = thumbQueue.shift();
     if (!card.isConnected) continue; // its view was rebuilt meanwhile; the new card asks again
-    const f = card._file;
-    thumbsBusy++;
+    const f = card._file, key = thumbKey(f);
+    if (thumbs.has(key)) { showThumb(card, thumbs.get(key)); continue; }
+    if (pendingThumbs.has(key)) { pendingThumbs.get(key).push(card); continue; }
+    pendingThumbs.set(key, [card]);
     invoke("recording_thumb", { name: f.name })
       .then((path) => path && window.__TAURI__ ? window.__TAURI__.core.convertFileSrc(path) : null, () => null)
-      .then((src) => { thumbs.set(thumbKey(f), src); showThumb(card, src); })
-      .finally(() => { thumbsBusy--; pumpThumbs(); });
+      .then((src) => {
+        thumbs.set(key, src);
+        for (const target of pendingThumbs.get(key)) if (target.isConnected) showThumb(target, src);
+      })
+      .finally(() => { pendingThumbs.delete(key); pumpThumbs(); });
   }
 }
 
@@ -2116,10 +2137,10 @@ function playReel(d, reel, f) {
 }
 
 let gridKey = null;
-function renderGrid() {
+function renderGrid(today) {
   const grid = $("#pb-grid");
   if (grid.hidden) return;
-  const files = PB.cams.flatMap(dayFiles).sort((a, b) => a.start - b.start);
+  const files = today ?? dayFiles();
   // Rebuild only when the day's files change; the 10 s refresh would otherwise reload every image.
   const key = JSON.stringify([PB.day, files.map(thumbKey), PB.cur?.name]);
   if (key === gridKey) return;
@@ -2156,7 +2177,7 @@ function renderEvents() {
   $("#pb-tab-files").setAttribute("aria-pressed", String(!on));
   $("#pb-tab-events").setAttribute("aria-pressed", String(on));
   if (!on) return;
-  $("#pb-files-title").textContent = `Events · ${fmtDay(PB.day)}`;
+  $("#pb-files-title").title = $("#pb-files-title").textContent = `Events · ${fmtDay(PB.day)}`;
   const names = [...new Set(state.devices.map((d) => d.name).concat(PB.events.map((e) => e.name)))].sort();
   const sel = $("#pb-event-cam");
   if (sel.options.length !== names.length + 1 || names.some((n, i) => sel.options[i + 1].value !== n)) {
@@ -2182,20 +2203,113 @@ function renderEvents() {
   }));
 }
 
-let filesKey = null;
+// File objects survive polling only while their folder, name, size and last write are unchanged.
+const clipChecks = new Map();
+let selectionDay = null, deleting = false;
+const selectedClips = () => [...clipChecks.keys()].filter(f => clipChecks.get(f).checked);
+
+function renderSelection() {
+  const files = selectedClips(), n = files.length;
+  const all = $("#pb-all"), del = $("#pb-delete");
+  $("#pb-batch").hidden = !clipChecks.size;
+  $("#pb-file-list").inert = deleting && PB.source === "local";
+  all.disabled = deleting || !clipChecks.size;
+  all.checked = n > 0 && n === clipChecks.size;
+  all.indeterminate = n > 0 && n < clipChecks.size;
+  del.disabled = deleting || !n;
+  del.textContent = deleting ? "Deleting…" : "Delete selected";
+  $("#pb-selection").textContent = n ? `${n} selected · ${fmtBytes(files.reduce((sum, f) => sum + f.size, 0))}` : "";
+}
+
+async function deleteClips(files) {
+  if (deleting || !files.length || PB.source !== "local" || PB.tab !== "files") return;
+  if (files.includes(activeClip())) { renderFiles(); toast("The newest clip is still recording. Review your selection."); return; }
+  const first = files[0], dir = PB.dir, count = files.length;
+  const label = count === 1 ? `1 recording from ${camLabel(first.cam)} at ${fmtDay(first.start)} ${fmtTime(first.start)}`
+    : `${count} recordings from ${camLabel(first.cam)} on ${fmtDay(PB.day)}`;
+  const size = fmtBytes(files.reduce((sum, f) => sum + f.size, 0));
+  const tomorrow = addDays(PB.day, 1);
+  const overnight = files.some(f => f.start < PB.day || f.end > tomorrow) ? "\nThis removes entire files, including footage across midnight." : "";
+  if (!confirm(`Permanently delete ${label} (${size}) from local storage?${overnight}\n\nThis can't be undone.`)) return;
+  deleting = true;
+  renderSelection();
+  const generation = ++PB.generation, current = PB.cur, offset = video.currentTime, playing = !video.paused;
+  // Release the file before asking Windows to remove it. Restore playback if that file fails.
+  const release = files.includes(current);
+  if (release) {
+    video.pause(); video.removeAttribute("src"); video.load();
+    PB.cur = null;
+    showMsg("Deleting recording…");
+  }
+  let failed = null;
+  try {
+    failed = await invoke("delete_recordings", { dir, files: files.map(({ name, size, modified }) => ({ name, size, modified })) });
+    const removed = new Set();
+    for (const f of files) {
+      if (failed[f.name]) continue;
+      removed.add(f.name);
+      thumbs.delete(thumbKey(f));
+      const box = clipChecks.get(f);
+      if (box) box.checked = false;
+    }
+    for (const tile of tiles) {
+      const reel = tile.reel;
+      if (reel?.source !== "local" || reel.dir !== dir) continue;
+      reel.files = reel.files.filter(f => !removed.has(f.name));
+      if (!reel.files.length) reel.note = "Nothing recorded today";
+      tile.key = null; // redraw the strip on the next live refresh
+    }
+    const errors = Object.entries(failed);
+    toast(errors.length ? `Deleted ${removed.size} of ${count}. ${errors[0][0]}: ${errors[0][1]}`
+      : `Deleted ${count} recording${count === 1 ? "" : "s"} · ${size}`);
+  } catch (e) {
+    toast(`Couldn't delete recordings: ${e}`);
+  } finally {
+    deleting = false;
+    if (release && generation === PB.generation) {
+      if (!failed || failed[current.name]) {
+        PB.cur = current; PB.seek = offset; PB.autoplay = playing;
+        video.src = fileSrc(current.name, dir);
+        showMsg("");
+      } else {
+        PB.mark = [null, null];
+        showMsg("Recording deleted. Choose another clip to play.");
+      }
+    }
+    renderSelection();
+    if (PB.source === "local") await loadRecordings();
+  }
+}
+
+// The recorder rotates segments itself, so reserve the newest one while the camera is recording.
+function activeClip() {
+  return PB.source === "local" && state.devices.some(d => d.recording && safeName(d.name) === PB.cam) ? camFiles(PB.cam).at(-1) : null;
+}
+
+let filesKey = null, listedActive = null;
 function renderFiles() {
   renderEvents();
-  if (PB.tab === "events") return;
-  $("#pb-files-title").textContent = PB.cam ? `${camLabel(PB.cam)} · ${fmtDay(PB.day)}` : "Recordings";
+  if (PB.tab === "events") {
+    clipChecks.clear();
+    renderSelection();
+    return;
+  }
+  const title = $("#pb-files-title");
+  title.title = title.textContent = PB.cam ? `${camLabel(PB.cam)} · ${fmtDay(PB.day)}` : "Recordings";
   const files = PB.cam ? dayFiles(PB.cam) : [];
   const list = $("#pb-file-list");
+  const active = activeClip();
+  listedActive = active;
   // Rebuild only on change: the 10 s refresh would otherwise reload every thumbnail.
-  const key = JSON.stringify([PB.cam, PB.day, files.map((f) => [thumbKey(f), f.end]), PB.cur?.name, PB.listThumbs]);
+  const key = JSON.stringify([PB.source, PB.dir, PB.cam, PB.day, files.map((f) => [thumbKey(f), f.end, f.modified]), PB.cur?.name, PB.listThumbs, active?.name]);
   if (key === filesKey) return;
   filesKey = key;
+  const checked = new Set(selectionDay === PB.day ? selectedClips() : []);
+  selectionDay = PB.day;
+  clipChecks.clear();
   list.classList.toggle("thumbs", PB.listThumbs && PB.source === "local");
   listThumbObserver.disconnect();
-  if (!files.length) { list.replaceChildren(el("li", "pb-empty", "Nothing recorded this day.")); return; }
+  if (!files.length) { list.replaceChildren(el("li", "pb-empty", "Nothing recorded this day.")); renderSelection(); return; }
   const counts = new Map();
   for (const f of files) { const h = new Date(f.start).getHours(); counts.set(h, (counts.get(h) || 0) + 1); }
   let previousHour = null;
@@ -2209,18 +2323,21 @@ function renderFiles() {
     }
     li.append(Object.assign(el("span", "pb-file-time"), { textContent: fmtTime(f.start) }));
     li.append(Object.assign(el("span", "pb-file-meta"), { textContent: `Until ${fmtTime(f.end)} · ${fmtDur(f.end - f.start)}${f.sd ? " · SD" + (f.types ? ` · ${sdTypeLabel(f.types)}` : "") : ` · ${fmtBytes(f.size)}`}` }));
-    const menu = el("span", "device-menu");
-    const reveal = Object.assign(el("button"), { textContent: "Show in folder" });
-    reveal.onclick = (e) => { e.stopPropagation(); call("reveal_recording", { name: f.name }); };
-    const del = Object.assign(el("button", "danger"), { textContent: "Delete" });
-    del.onclick = (e) => {
-      e.stopPropagation();
-      if (!confirm(`Delete the ${camLabel(f.cam)} recording from ${fmtDay(f.start)} ${fmtTime(f.start)}? This can't be undone.`)) return;
-      if (f === PB.cur) { video.removeAttribute("src"); video.load(); PB.cur = null; showMsg("Recording deleted."); }
-      call("delete_recording", { name: f.name }).finally(loadRecordings);
-    };
-    menu.append(reveal, del);
-    if (PB.source === "local") li.append(menu);
+    if (PB.source === "local") {
+      const box = Object.assign(el("input"), { type: "checkbox", checked: checked.has(f), disabled: f === active });
+      box.title = f === active ? "Still recording" : `Select ${camLabel(f.cam)} at ${fmtTime(f.start)}`;
+      box.setAttribute("aria-label", box.title);
+      box.onclick = (e) => e.stopPropagation();
+      box.onchange = renderSelection;
+      if (!box.disabled) clipChecks.set(f, box);
+      const menu = el("span", "device-menu");
+      const reveal = Object.assign(el("button"), { textContent: "Show in folder" });
+      reveal.onclick = (e) => { e.stopPropagation(); call("reveal_recording", { name: f.name }); };
+      const del = Object.assign(el("button", "danger"), { textContent: f === active ? "Recording…" : "Delete", disabled: f === active });
+      del.onclick = (e) => { e.stopPropagation(); return deleteClips([f]); };
+      menu.append(reveal, del);
+      li.append(box, menu);
+    }
     li.onclick = () => openFile(f, 0, true);
     li.onkeydown = (e) => { if (e.target === li && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openFile(f, 0, true); } };
     const hour = new Date(f.start).getHours();
@@ -2230,7 +2347,8 @@ function renderFiles() {
     header.append(Object.assign(el("strong"), { textContent: `${String(hour).padStart(2, "0")}:00` }), Object.assign(el("span"), { textContent: `${counts.get(hour)} recording${counts.get(hour) === 1 ? "" : "s"}` }));
     return [header, li];
   }));
-  list.querySelector(".current")?.scrollIntoView({ block: "nearest" });
+  renderSelection();
+  if (!checked.size) list.querySelector(".current")?.scrollIntoView({ block: "nearest" });
 }
 
 function renderTimeline() {
@@ -2281,7 +2399,7 @@ function renderTimeline() {
       track.append(e);
     }
     // Camera SD clips carry the camera's own detection types (recordType): one marker row per type.
-    for (const [type] of cam ? SD_TYPES : []) {
+    for (const [type] of cam && PB.source === "sd" ? SD_TYPES : []) {
       const clips = camFiles(cam).filter((f) => f.sd && f.types?.split(",").includes(type));
       for (const m of markerLayout(clips, v0, v1)) {
         const e = el("span", `tl-ev sd-${type}`);
@@ -2406,6 +2524,7 @@ async function feedSd(f, progress) {
 }
 
 async function openFile(f, offset, play) {
+  if (deleting && !f.sd) return;
   const generation = ++PB.generation;
   if (f.sd && !f.src && !(PB.cur === f && PB.feed?.f === f)) {
     PB.cur = f; PB.feed = null; video.pause(); video.removeAttribute("src"); video.load();
@@ -2550,6 +2669,7 @@ function setSpeed(s) {
 }
 
 function act(a) {
+  if (PB.source === "sd" && (a === "in" || a === "out")) return;
   if (!$("#pb-grid").hidden) setGridMode(false); // transport controls act on the player, so show it
   const f = PB.cur;
   if (!f) {
@@ -2704,6 +2824,11 @@ async function loadSdRecordings() {
   } catch(e) { if (generation === PB.generation) { showMsg(`Camera SD unavailable: ${e}. Try Refresh, another date, or Local storage.`); } }
 }
 function setupPlayback() {
+  $("#pb-all").onchange = () => {
+    for (const box of clipChecks.values()) box.checked = $("#pb-all").checked;
+    renderSelection();
+  };
+  $("#pb-delete").onclick = () => deleteClips(selectedClips());
   $("#pb-source").onchange = e => { PB.source = e.target.value; resetPlaybackSource(); loadRecordings(); };
   $("#pb-sd-camera").onchange = e => { PB.sdId = +e.target.value; resetPlaybackSource(); loadRecordings(); };
   $("#pb-sd-refresh").onclick = () => { PB.sdKey = null; loadRecordings(); };
@@ -2778,7 +2903,8 @@ function setupPlayback() {
   };
   setupTimeline();
   document.addEventListener("keydown", (e) => {
-    if (!PB.on || document.querySelector("dialog[open]") || e.target.closest?.("input, select, textarea") || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!PB.on || e.defaultPrevented || document.querySelector("dialog[open]") || e.target.closest?.("input, select, textarea") || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === " " && e.target.closest?.("button, summary")) return;
     const keys = { " ": "play", ArrowLeft: "back", ArrowRight: "fwd", ",": "frame-back", ".": "frame-fwd", i: "in", o: "out", f: "full" };
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     // Extras on the open recording: a minute at a time, its start/end, and zoom.
@@ -2914,13 +3040,18 @@ function demoInvoke(cmd, args) {
     { key: "bright", label: "Brightness", kind: "range", value: "128", display: "128", min: 0, max: 255, options: [] },
     { key: "daynight", label: "Day / night", kind: "choice", value: "color", display: "Always color", options: [{ value: "auto", label: "Auto" }, { value: "color", label: "Always color" }] },
     { key: "model", label: "Model", kind: "info", value: "Argus 4 Pro", display: "Argus 4 Pro", options: [] }] });
+  if (cmd === "delete_recordings") {
+    demoInvoke.deleted ||= new Set();
+    for (const f of args.files) demoInvoke.deleted.add(f.name);
+    return Promise.resolve({});
+  }
   if (cmd === "list_recordings") {
     // A day of motion clips plus one continuous camera, all named after demo.mp4 next to the page.
     const day = new Date().setHours(0, 0, 0, 0), files = [];
     const name = (cam, t) => { const d = new Date(t), p = (n) => String(n).padStart(2, "0"); return `${cam}_${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}.mp4`; };
     for (let h = 6; h < 22; h += 1.7) files.push({ name: name("Front_Yard", day + h * 3600e3), size: 38e6, modified: day + h * 3600e3 + 9 * 60e3 });
     for (let h = 0; h < 12; h += 0.5) files.push({ name: name("Driveway", day + h * 3600e3), size: 410e6, modified: day + (h + 0.5) * 3600e3 });
-    return Promise.resolve({ dir: "", files });
+    return Promise.resolve({ dir: "", files: files.filter(f => !demoInvoke.deleted?.has(f.name)) });
   }
   if (cmd === "motion_events") {
     const day = new Date().setHours(0, 0, 0, 0), ai = [null, "people", null, "vehicle"];

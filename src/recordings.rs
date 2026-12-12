@@ -1,12 +1,13 @@
 //! Playback side of local recording: list the MP4 segments in the recording folder, export clips, grab stills.
 //! The UI plays files straight from disk through Tauri's asset protocol.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct File {
     pub name: String,
     pub size: u64,
@@ -28,9 +29,10 @@ pub fn list(dir: &Path) -> Listing {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
+            if !name.to_ascii_lowercase().ends_with(".mp4") { return None; }
             let meta = e.metadata().ok()?;
             let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
-            (meta.is_file() && name.to_ascii_lowercase().ends_with(".mp4")).then_some(File { name, size: meta.len(), modified })
+            meta.is_file().then_some(File { name, size: meta.len(), modified })
         })
         .collect();
     Listing { dir: dir.to_owned(), files }
@@ -47,6 +49,27 @@ pub fn resolve(dir: &Path, name: &str) -> Result<PathBuf, String> {
         return Err("recording not found".into());
     }
     Ok(path)
+}
+
+/// Delete only the versions shown in Playback. A segment may still be growing while the user confirms.
+pub fn delete(dir: &Path, files: Vec<File>) -> HashMap<String, String> {
+    let mut errors = HashMap::new();
+    for file in files {
+        let result = resolve(dir, &file.name).and_then(|path| {
+            let meta = path.metadata().map_err(|e| e.to_string())?;
+            let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            if meta.len() != file.size || modified.map(|t| t.as_millis() as u64) != Some(file.modified) {
+                return Err("recording changed since it was listed".into());
+            }
+            std::fs::remove_file(path).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(thumb_dir(dir).join(&file.name).with_extension("jpg"));
+            Ok(())
+        });
+        if let Err(e) = result {
+            errors.insert(file.name, e);
+        }
+    }
+    errors
 }
 
 fn stem(path: &Path) -> String {
@@ -109,6 +132,38 @@ pub async fn thumb(src: &Path, dir: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_delete_checks_each_file_and_only_removes_matching_previews() {
+        let dir = PathBuf::from(format!("target/delete-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(thumb_dir(&dir)).unwrap();
+        for name in ["A.mp4", "B.MP4", "C.mp4", "D.mp4"] {
+            std::fs::write(dir.join(name), b"video").unwrap();
+            std::fs::write(thumb_dir(&dir).join(name).with_extension("jpg"), b"preview").unwrap();
+        }
+        let saved = crate::prefs::get();
+        crate::prefs::set(crate::prefs::Prefs { record_dir: dir.clone(), ..saved.clone() });
+        assert!(crate::delete_recordings(dir.join("other"), vec![]).is_err());
+        assert!(crate::delete_recordings(dir.clone(), vec![]).unwrap().is_empty());
+        let mut files = list(&dir).files;
+        files.retain(|f| f.name != "D.mp4");
+        std::fs::write(dir.join("C.mp4"), b"still growing").unwrap();
+        for name in ["missing.mp4", "../D.mp4", "..\\D.mp4", "C:D.mp4", "notes.txt"] {
+            files.push(File { name: name.into(), size: 0, modified: 0 });
+        }
+        let errors = crate::delete_recordings(dir.clone(), files).unwrap();
+        crate::prefs::set(saved);
+        assert_eq!(errors.len(), 6);
+        assert!(errors["C.mp4"].contains("changed"));
+        assert!(errors["missing.mp4"].contains("not found"));
+        for (stem, kept) in [("A", false), ("B", false), ("C", true), ("D", true)] {
+            let ext = if stem == "B" { "MP4" } else { "mp4" };
+            assert_eq!(dir.join(format!("{stem}.{ext}")).exists(), kept);
+            assert_eq!(thumb_dir(&dir).join(format!("{stem}.jpg")).exists(), kept);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn resolve_rejects_paths_outside_the_folder() {
