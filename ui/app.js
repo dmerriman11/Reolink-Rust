@@ -323,7 +323,11 @@ function rawPlayer(canvas, url, onFirst, onFail, onEnd) {
       catchingUp = true;
       return decode({ key, data, stream });
     }
+    // Show the first uncached keyframe while the jitter buffer fills. Seed the usual
+    // clock for audio and later frames, and never send this key to the decoder twice.
+    const preview = key && !dec && playout.last === null;
     const { due, overflow } = playout.add(us, performance.now());
+    if (preview) return decode({ key, data, stream });
     if (overflow) {
       console.warn("live stream can't keep up, skipping ahead");
       held = [];
@@ -1830,7 +1834,7 @@ async function loadRecordings() {
     const last = PB.files.at(-1), today = dayOf(Date.now());
     PB.cam = last?.cam ?? null;
     setDay(today);
-    if (last && last.end > today) openFile(last, Math.max(0, today - last.start) / SEC, false);
+    if (last && last.end > today) return openFile(last, Math.max(0, today - last.start) / SEC, false);
     else showMsg(last ? "No recordings today. Pick an earlier day with the arrows or the day list."
       : "No recordings yet. Press Record on a live tile, or turn on Local recording in Settings.");
   }
@@ -2286,10 +2290,30 @@ function activeClip() {
   return PB.source === "local" && state.devices.some(d => d.recording && safeName(d.name) === PB.cam) ? camFiles(PB.cam).at(-1) : null;
 }
 
-let filesKey = null, listedActive = null;
+let filesKey = null, listedActive = null, listedCurrent = null;
+const fileRows = new Map(), timelineSegments = new Map();
+
+function fileDetails(f) {
+  const info = f.sd ? "SD" + (f.types ? ` · ${sdTypeLabel(f.types)}` : "") : fmtBytes(f.size);
+  return `Until ${fmtTime(f.end)} · ${fmtDur(f.end - f.start)} · ${info}`;
+}
+
+function highlightFile() {
+  if (listedCurrent === PB.cur) return;
+  const old = fileRows.get(listedCurrent), row = fileRows.get(PB.cur);
+  if (old) old.className = "pb-file";
+  if (row) {
+    row.className = "pb-file current";
+    const all = $("#pb-all");
+    if (!all.checked && !all.indeterminate) row.scrollIntoView({ block: "nearest" });
+  }
+  listedCurrent = PB.cur;
+}
+
 function renderFiles() {
   renderEvents();
   if (PB.tab === "events") {
+    fileRows.clear();
     clipChecks.clear();
     renderSelection();
     return;
@@ -2301,9 +2325,11 @@ function renderFiles() {
   const active = activeClip();
   listedActive = active;
   // Rebuild only on change: the 10 s refresh would otherwise reload every thumbnail.
-  const key = JSON.stringify([PB.source, PB.dir, PB.cam, PB.day, files.map((f) => [thumbKey(f), f.end, f.modified]), PB.cur?.name, PB.listThumbs, active?.name]);
-  if (key === filesKey) return;
+  const key = JSON.stringify([PB.source, PB.dir, PB.cam, PB.day, files.map((f) => [thumbKey(f), f.end]), PB.listThumbs, active?.name]);
+  if (key === filesKey) return highlightFile();
   filesKey = key;
+  fileRows.clear();
+  listedCurrent = PB.cur;
   const checked = new Set(selectionDay === PB.day ? selectedClips() : []);
   selectionDay = PB.day;
   clipChecks.clear();
@@ -2317,12 +2343,13 @@ function renderFiles() {
     const li = el("li", "pb-file" + (f === PB.cur ? " current" : ""));
     li.tabIndex = 0;
     li._file = f;
+    fileRows.set(f, li);
     if (PB.listThumbs && PB.source === "local") {
       li.append(el("span", "pb-thumb"));
       watchThumb(li, listThumbObserver);
     }
     li.append(Object.assign(el("span", "pb-file-time"), { textContent: fmtTime(f.start) }));
-    li.append(Object.assign(el("span", "pb-file-meta"), { textContent: `Until ${fmtTime(f.end)} · ${fmtDur(f.end - f.start)}${f.sd ? " · SD" + (f.types ? ` · ${sdTypeLabel(f.types)}` : "") : ` · ${fmtBytes(f.size)}`}` }));
+    li.append(Object.assign(el("span", "pb-file-meta"), { textContent: fileDetails(f) }));
     if (PB.source === "local") {
       const box = Object.assign(el("input"), { type: "checkbox", checked: checked.has(f), disabled: f === active });
       box.title = f === active ? "Still recording" : `Select ${camLabel(f.cam)} at ${fmtTime(f.start)}`;
@@ -2351,10 +2378,12 @@ function renderFiles() {
   if (!checked.size) list.querySelector(".current")?.scrollIntoView({ block: "nearest" });
 }
 
+const timelineWidth = (a, b) => `max(2px, ${((b - a) / (PB.v1 - PB.v0)) * 100}%)`;
+
 function renderTimeline() {
+  timelineSegments.clear();
   const { v0, v1 } = PB, span = v1 - v0;
   const x = (t) => `${((t - v0) / span) * 100}%`;
-  const width = (a, b) => `max(2px, ${((b - a) / span) * 100}%)`;
   const step = TICKS.find((s) => span / s <= 12) ?? TICKS.at(-1);
   const scale = el("div", "tl-scale");
   for (let t = PB.day + Math.ceil((v0 - PB.day) / step) * step; t <= v1; t += step) {
@@ -2381,15 +2410,16 @@ function renderTimeline() {
     for (const f of cam ? camFiles(cam) : []) {
       if (f.end <= v0 || f.start >= v1) continue;
       const seg = el("span", "tl-seg" + (f === PB.cur ? " current" : ""));
+      timelineSegments.set(f, seg);
       seg.style.left = x(Math.max(f.start, v0));
-      seg.style.width = width(Math.max(f.start, v0), Math.min(f.end, v1));
+      seg.style.width = timelineWidth(Math.max(f.start, v0), Math.min(f.end, v1));
       track.append(seg);
     }
     if (cam && PB.cur?.cam === cam && PB.mark[0] != null) {
       const a = PB.cur.start + PB.mark[0] * SEC, b = PB.mark[1] != null ? PB.cur.start + PB.mark[1] * SEC : a;
       const m = el("span", "tl-mark");
       m.style.left = x(a);
-      m.style.width = width(a, b);
+      m.style.width = timelineWidth(a, b);
       track.append(m);
     }
     for (const m of cam ? markerLayout(PB.events.filter((ev) => safeName(ev.name) === cam), v0, v1) : []) {
@@ -2490,8 +2520,9 @@ async function readRange(path, from, to) {
   return r.arrayBuffer();
 }
 const appendBuffer = (sb, data) => new Promise((resolve, reject) => {
-  sb.addEventListener("updateend", resolve, { once: true });
-  sb.addEventListener("error", () => reject(new Error("the browser rejected the video data")), { once: true });
+  const fail = () => reject(new Error("the browser rejected the video data"));
+  sb.addEventListener("updateend", () => { sb.removeEventListener("error", fail); resolve(); }, { once: true });
+  sb.addEventListener("error", fail, { once: true });
   sb.appendBuffer(data);
 });
 async function feedSd(f, progress) {
@@ -2505,18 +2536,28 @@ async function feedSd(f, progress) {
   ms.duration = (f.end - f.start) / SEC;
   const buffers = new Map(), have = {};
   try {
-    for (let p = progress; live(); p = await invoke("sd_recording_progress", { key: p.key })) {
-      for (const r of pendingRanges(p, have)) {
+    let p = progress;
+    while (live()) {
+      if (p.error) { showMsg(`Camera SD: ${p.error}`); return; }
+      // The asset protocol may cap a response at 1 MB. Drain known bytes, alternating
+      // tracks, before waiting for the camera to produce any more.
+      const ranges = pendingRanges(p, have);
+      for (const r of ranges) {
+        if (!live()) return;
         let sb = buffers.get(r.path);
         if (!sb) buffers.set(r.path, (sb = ms.addSourceBuffer(r.mime)));
         const data = await readRange(r.path, r.from, r.to);
         if (!live()) return;
+        if (!data.byteLength) throw new Error("empty video range");
         await appendBuffer(sb, data);
-        have[r.path] = r.from + data.byteLength; // the asset protocol caps a range at 1 MB; the rest comes next round
+        have[r.path] = r.from + data.byteLength;
       }
-      if (p.error) { showMsg(`Camera SD: ${p.error}`); return; }
+      if (!live()) return;
       if (feedComplete(p, have)) { if (ms.readyState === "open") ms.endOfStream(); return; }
-      await sleep(500);
+      if (ranges.length) continue;
+      await sleep(video.readyState < 2 ? 100 : 500);
+      if (!live()) return;
+      p = await invoke("sd_recording_progress", { key: p.key });
     }
   } catch (e) {
     if (live()) showMsg(`Camera SD: ${e.message || e}`);
@@ -2534,8 +2575,11 @@ async function openFile(f, offset, play) {
       let p = await invoke("sd_recording_start", { id: f.sdId, start: f.sdStart, end: f.sdEnd });
       const supported = (m) => typeof MediaSource !== "undefined" && MediaSource.isTypeSupported(m);
       // No fragments to feed (no ffmpeg, a codec this browser won't stream): wait for the whole file as before.
-      while (fallback(p) === "wait" || (p.tracks.length && !canFeed(p, supported) && !p.done)) {
-        await sleep(1000);
+      let delay = 50;
+      while (!p.error && (fallback(p) === "wait" || (p.tracks.length && !canFeed(p, supported) && !p.done))) {
+        if (generation !== PB.generation || PB.source !== "sd" || !PB.on) return;
+        await sleep(delay);
+        delay = Math.min(500, delay * 2);
         if (generation !== PB.generation || PB.source !== "sd" || !PB.on) return;
         p = await invoke("sd_recording_progress", { key: p.key });
       }
@@ -2550,8 +2594,12 @@ async function openFile(f, offset, play) {
       }
     } catch(e) { if (generation === PB.generation) showMsg(`Camera SD: ${e}`); return; }
   }
+  const previous = PB.cur, at = f.start + offset * SEC;
+  // Within the same local list only the highlights and player controls move. A day,
+  // camera, recording status or mark change still needs the full view.
+  const reuse = !f.sd && previous?.cam === f.cam && PB.cam === f.cam && dayOf(at) === PB.day
+    && fileRows.has(f) && $("#pb-grid").hidden && PB.mark[0] == null && listedActive === activeClip();
   PB.cam = f.cam;
-  const at = f.start + offset * SEC;
   if (dayOf(at) !== PB.day && !f.sd) setDay(dayOf(at), at);
   if (PB.cur === f && video.readyState > 0) {
     video.currentTime = offset;
@@ -2565,15 +2613,36 @@ async function openFile(f, offset, play) {
     showMsg("");
     video.src = f.src || fileSrc(f.name);
   }
+  if (reuse) {
+    highlightFile();
+    const old = timelineSegments.get(previous), current = timelineSegments.get(f);
+    if (old) old.className = "tl-seg";
+    if (current) current.className = "tl-seg current";
+    renderClip();
+    tick();
+    return;
+  }
   renderPlayback();
 }
 
 video.onloadedmetadata = () => {
   const f = PB.cur;
+  const end = f?.end;
   if (f && Number.isFinite(video.duration) && video.duration > 0) f.end = f.start + video.duration * SEC;
   video.currentTime = Math.min(PB.seek, video.duration || 0);
   if (PB.autoplay) video.play().catch(() => {});
-  renderPlayback();
+  if (!PB.on) return;
+  if (f && f.end !== end) {
+    // Disk timestamps only approximate duration. A correction usually changes just
+    // this row and one bar. Rebuild if it changes which clips intersect the view.
+    const row = fileRows.get(f), seg = timelineSegments.get(f);
+    if (f.sd || !row || !$("#pb-grid").hidden || f.end <= PB.day ||
+        !!seg !== (f.end > PB.v0 && f.start < PB.v1)) return renderPlayback();
+    row.querySelector(".pb-file-meta").textContent = fileDetails(f);
+    if (seg) seg.style.width = timelineWidth(Math.max(f.start, PB.v0), Math.min(f.end, PB.v1));
+    renderClip();
+  }
+  tick();
 };
 video.onerror = () => {
   if (!video.getAttribute("src")) return;
@@ -2956,6 +3025,11 @@ setupPtz();
 setupDialog();
 refresh();
 setInterval(refresh, 800);
+// Coalesce cameras coming online together. The periodic refresh covers missed events.
+let connectionRefresh = null;
+window.__TAURI__?.event?.listen("connection-changed", () => {
+  connectionRefresh ??= requestAnimationFrame(() => { connectionRefresh = null; refresh(); });
+});
 $("#rescan").onclick = () => scanLan();
 setupSettings();
 setupPlayback();

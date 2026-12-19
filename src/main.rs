@@ -734,7 +734,7 @@ async fn reboot_camera(app: State<'_, App>, id: u64) -> Result<(), String> {
 }
 
 /// Motion events overlapping [from, to) in unix ms, newest first.
-#[tauri::command]
+#[tauri::command(async)]
 fn motion_events(from: i64, to: i64) -> Vec<events::Event> {
     events::range(from, to)
 }
@@ -1123,7 +1123,7 @@ fn main() {
         .setup(|app| {
             let _ = events::APP.set(app.handle().clone());
             let _ = events::SHOW_WINDOW.set(show_window);
-            events::prune();
+            tauri::async_runtime::spawn_blocking(events::prune);
             Ok(tray(app)?)
         })
         // Minimizing or closing tucks the window into the tray; Quit is in the tray menu.

@@ -402,6 +402,7 @@ async fn run(cfg: DeviceConfig, mut rx: UnboundedReceiver<Cmd>, state: Arc<Mutex
             s.status = format!("Reconnecting in {backoff}s: {err:#}");
         }
         views.stop();
+        crate::events::connection_changed();
         log::warn!("{}: {err:#}", cfg.name);
         // Keep commands flowing while offline so the UI's wishes apply on reconnect.
         let sleep = tokio::time::sleep(Duration::from_secs(backoff));
@@ -598,39 +599,43 @@ async fn session(
         anyhow::bail!("camera offered weaker encryption than the AES it used before; refused in case something on the network is intercepting (edit the camera to accept it)");
     }
 
-    // Fail closed: require advertised optical PTZ and a readable lens range.
-    let lens = tokio::time::timeout(CONTROL_TIMEOUT, async {
+    // Poll these beside the live command and frame receiver. Keeping the futures in this
+    // session cancels outstanding probes on disconnect, before a new session can publish state.
+    let lens_probe = tokio::time::timeout(CONTROL_TIMEOUT, async {
         let support = cam.get_support().await.ok()?;
         let item = support.items.iter().find(|i| i.chn_id == u32::from(cfg.channel))?;
         if !optical_ptz(item.ptz_type) { return None; }
         let lens = cam.get_zoom().await.ok()?;
         Some((lens.zoom.max_pos > lens.zoom.min_pos, lens.focus.max_pos > lens.focus.min_pos))
-    }).await.ok().flatten().unwrap_or((false, false));
-    let battery = cam.battery_info().await.ok();
+    });
+    let motion_probe = cam.listen_on_motion();
+    let battery_probe = cam.battery_info();
+    tokio::pin!(lens_probe, motion_probe, battery_probe);
+    let (mut lens_pending, mut motion_pending, mut battery_pending) = (true, true, true);
+    let mut battery_supported = false;
     set(&|s| {
-        s.lens_zoom = lens.0;
-        s.lens_focus = lens.1;
+        // Fail closed until the camera advertises optical PTZ and a readable lens range.
+        s.lens_zoom = false;
+        s.lens_focus = false;
         s.online = true;
         s.status = "Online".into();
         s.aes = cam.is_aes();
-        s.battery = battery.as_ref().map(|b| b.battery_percent);
-        s.charging = battery.as_ref().is_some_and(|b| b.charge_status == "charging");
+        s.battery = None;
+        s.charging = false;
     });
+    crate::events::connection_changed();
 
     let mut live: Option<Live> = None;
     let mut ping = tokio::time::interval(Duration::from_secs(5));
     let mut battery_poll = tokio::time::interval(Duration::from_secs(60));
     let mut wifi_poll = tokio::time::interval(Duration::from_secs(30));
+    // A fresh login already proves liveness. Keep initial telemetry out of the stream handshake.
+    ping.reset();
+    wifi_poll.reset_after(Duration::from_secs(1));
     let mut wifi_supported = true; // cleared once a wired camera rejects the query
     let mut space_poll = tokio::time::interval(Duration::from_secs(60));
     // Motion events drive the alarm beep and motion recording; not every camera offers them.
-    let mut motion = match cam.listen_on_motion().await {
-        Ok(m) => Some(m),
-        Err(e) => {
-            log::info!("{}: no motion events: {e}", cfg.name);
-            None
-        }
-    };
+    let mut motion = None;
     let mut motion_until: Option<Instant> = None;
     let mut motion_start: Option<i64> = None; // the open event in the motion log
     let mut auto = false; // the local recording schedule is recording this camera
@@ -644,6 +649,30 @@ async fn session(
         } else {
             tokio::select! {
                 c = rx.recv() => match c { None => return Ok(()), c => c },
+                result = &mut motion_probe, if motion_pending => {
+                    motion_pending = false;
+                    match result {
+                        Ok(m) => motion = Some(m),
+                        Err(e) => log::info!("{}: no motion events: {e}", cfg.name),
+                    }
+                    None
+                }
+                result = &mut lens_probe, if lens_pending => {
+                    lens_pending = false;
+                    if let Ok(Some((zoom, focus))) = result {
+                        set(&|s| { s.lens_zoom = zoom; s.lens_focus = focus; });
+                    }
+                    None
+                }
+                result = &mut battery_probe, if battery_pending => {
+                    battery_pending = false;
+                    if let Ok(b) = result {
+                        battery_supported = true;
+                        battery_poll.reset();
+                        set(&|s| { s.battery = Some(b.battery_percent); s.charging = b.charge_status == "charging"; });
+                    }
+                    None
+                }
                 _ = ping.tick() => {
                     let r = tokio::time::timeout(PING_TIMEOUT, draining(cam.ping(), &mut live, &cfg.name, state, views)).await;
                     r.context("ping: no answer")??.context("ping")?;
@@ -652,7 +681,7 @@ async fn session(
                     }
                     None
                 }
-                _ = battery_poll.tick(), if battery.is_some() => {
+                _ = battery_poll.tick(), if battery_supported => {
                     if let Ok(b) = draining(cam.battery_info(), &mut live, &cfg.name, state, views).await? {
                         set(&|s| { s.battery = Some(b.battery_percent); s.charging = b.charge_status == "charging"; });
                     }
@@ -761,6 +790,7 @@ async fn session(
                         s.recording = None;
                     }
                 });
+                crate::events::connection_changed();
             }
             Cmd::Record(on) => {
                 if on && RECORDING_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {

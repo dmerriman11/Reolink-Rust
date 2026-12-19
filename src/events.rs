@@ -111,16 +111,38 @@ pub fn prune() {
     let text = read(&p);
     let kept = pruned(&text, now_ms() - KEEP_DAYS * 86_400_000);
     if kept.len() != text.len() {
-        let _g = FILE.lock().unwrap();
-        if let Err(e) = std::fs::write(&p, kept) {
+        if let Err(e) = replace_prefix(&p, text.len(), &kept) {
             log::warn!("event log prune: {e}");
         }
     }
 }
 
+// Only append() can change the log while we parse the snapshot. Include the tail written
+// in the meantime and replace atomically so quitting during startup can't truncate the log.
+fn replace_prefix(path: &Path, parsed: usize, kept: &str) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let _g = FILE.lock().unwrap();
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() < parsed as u64 { return Ok(()); }
+    file.seek(SeekFrom::Start(parsed as u64))?;
+    let mut bytes = kept.as_bytes().to_vec();
+    file.read_to_end(&mut bytes)?;
+    drop(file);
+    let temp = path.with_extension("pruning");
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(temp, path)
+}
+
 // ---------- notifications ----------
 
 pub static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+/// Wake the UI on connection transitions. The periodic snapshot still handles missed events.
+pub fn connection_changed() {
+    use tauri::Emitter as _;
+    if let Some(app) = APP.get() {
+        let _ = app.emit("connection-changed", ());
+    }
+}
 /// Shows and focuses the main window (main.rs sets it); a clicked notification calls it.
 pub static SHOW_WINDOW: OnceLock<fn(&tauri::AppHandle)> = OnceLock::new();
 static LAST_NOTIFIED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
@@ -214,6 +236,15 @@ mod tests {
         assert_eq!(kept.lines().count(), 4);
         assert!(!kept.contains("Gone") && !kept.contains("not json"));
         assert_eq!(pruned(&kept, 1000), kept);
+    }
+
+    #[test]
+    fn pruning_preserves_motion_appended_while_parsing() {
+        let path = std::env::temp_dir().join(format!("reolink-events-{}.jsonl", std::process::id()));
+        std::fs::write(&path, "old\nkeep\nnew\n").unwrap();
+        replace_prefix(&path, "old\nkeep\n".len(), "keep\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep\nnew\n");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

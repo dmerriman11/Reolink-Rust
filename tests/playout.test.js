@@ -6,6 +6,37 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { Playout, framer, decoderConfigs } = require("../ui/playout.js");
 
+test("raw player previews the first live key once and keeps the next frame on the buffered clock", async () => {
+  const src = fs.readFileSync(path.join(__dirname, "../ui/app.js"), "utf8");
+  const decoded = [];
+  let receive, timer, now = 0;
+  const player = require("node:vm").runInNewContext(src.slice(src.indexOf("function rawPlayer("), src.indexOf("// Point a tile")) + "\nrawPlayer", {
+    Playout, decoderConfigs, AbortController, console, performance: { now: () => now },
+    setTimeout: (fn, ms) => { timer = { fn, ms }; }, clearTimeout() {},
+    fetch: async () => ({ body: { getReader: () => ({ read: () => new Promise(() => {}) }) } }),
+    framer: fn => { receive = fn; }, streamInfo: () => ({ codec: "avc1.640028" }), nalUnits: () => [],
+    VideoDecoder: class {
+      static async isConfigSupported() { return { supported: true }; }
+      configure() { this.state = "configured"; }
+      decode(chunk) { decoded.push(chunk.type); }
+      close() {}
+    },
+    EncodedVideoChunk: class { constructor({ type }) { this.type = type; } },
+  });
+  const p = player({ getContext() {} }, "mock");
+  await new Promise(resolve => setImmediate(resolve));
+  await receive(1, 0, new Uint8Array());
+  assert.deepEqual(decoded, ["key"]);
+  now = 50;
+  await receive(0, 50000, new Uint8Array());
+  assert.deepEqual(decoded, ["key"]);
+  assert.ok(timer.ms > 900);
+  now += timer.ms;
+  timer.fn();
+  assert.deepEqual(decoded, ["key", "delta"]);
+  p.stop();
+});
+
 const trace = (name) => fs.readFileSync(path.join(__dirname, "fixtures", name), "utf8").trim().split("\n")
   .map((l) => l.split(",").map(Number)).map(([at, cam]) => ({ at, us: Math.round(cam * 1000) >>> 0 }));
 

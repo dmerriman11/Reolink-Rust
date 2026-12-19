@@ -134,7 +134,7 @@ right-click menu has Show, Pause recording (stops manual and scheduled recording
 
 Reboot a saved camera and time its reconnect: `cargo run --example reboot_check -- "<device name>"`.
 
-Current version: **0.4.23**.
+Current version: **0.4.24**.
 
 Next phases toward parity with the official client:
 1. Optical auto-focus; AI detection sensitivity and AI zones (Argus 4 Pro refuses those messages)

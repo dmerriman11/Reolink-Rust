@@ -4,12 +4,13 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const source = fs.readFileSync(require.resolve("../ui/app.js"), "utf8");
 
-async function playback() {
+async function playback(code = source) {
   const nodes = new Map();
   const el = (tag, className) => ({ tag, className, children: [], options: [], dataset: {}, hidden: false, paused: true, currentTime: 0,
     classList: { toggle() {} }, style: { setProperty() {} }, setAttribute() {}, addEventListener() {},
     append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; },
-    querySelector() { return null; }, removeAttribute(k) { delete this[k]; }, load() {}, pause() {} });
+    querySelector(sel) { return this.children.find(c => "." + c.className === sel) ?? null; },
+    removeAttribute(k) { delete this[k]; }, load() {}, pause() {}, scrollIntoView() {} });
   const $ = (s) => { if (!nodes.has(s)) nodes.set(s, el()); return nodes.get(s); };
   $("#pb-grid").hidden = true;
   const calls = [], messages = [], prompts = [];
@@ -26,7 +27,7 @@ async function playback() {
       return failed;
     }, remove: () => ({}), dir: "C:\\Recordings" });
   const run = (s) => vm.runInContext(s, h);
-  run(source.slice(source.indexOf("// ---------- playback (NVR)"), source.indexOf("// ---------- refresh loop")));
+  run(code.slice(code.indexOf("// ---------- playback (NVR)"), code.indexOf("// ---------- refresh loop")));
   const pb = run("setupZoom = setupTimeline = () => {}; setupPlayback(); PB.on = true; PB");
   const day = run("isoDay(Date.now())");
   h.files = ["Side_08", "Gate_09", "Gate_10", "Gate_11"].map(prefix => ({
@@ -40,6 +41,81 @@ async function playback() {
   const del = () => $("#pb-delete").onclick();
   return { $, h, pb, calls, messages, prompts, rows, checks, check, all, del, run };
 }
+
+test("switching local clips keeps rows, selection and timeline, and updates both highlights", async () => {
+  const { $, rows, check, checks, run, pb } = await playback();
+  check(0);
+  const before = rows(), tracks = $("#tl-rows").children;
+  const segments = tracks.flatMap(row => row.children[1].children).filter(s => s.className.startsWith("tl-seg"));
+  for (const i of [1, 2, 0]) {
+    await before[i].onclick();
+    assert.equal(pb.cur, before[i]._file);
+    assert.equal(rows()[0], before[0]);
+    assert.equal(checks()[0].checked, true);
+    assert.equal($("#tl-rows").children, tracks);
+    assert.deepEqual(rows().filter(r => r.className.includes("current")), [before[i]]);
+    assert.deepEqual(segments.filter(s => s.className.includes("current")), [segments[i]]);
+  }
+  run("video.duration = 30; video.play = async () => {}; video.onloadedmetadata()");
+  assert.equal(pb.cur.end, pb.cur.start + 30000);
+  assert.match(rows()[0].children[1].textContent, /30 s/);
+  assert.equal(rows()[0], before[0]);
+  assert.equal($("#tl-rows").children, tracks);
+  assert.equal(segments[0].style.width, `max(2px, ${30000 / (pb.v1 - pb.v0) * 100}%)`);
+  run("PB.mark = [1, 2]; renderPlayback()");
+  await rows()[1].onclick();
+  assert.equal($("#pb-export").disabled, true);
+  assert.ok(!$("#tl-rows").children.some(row => row.children[1].children.some(s => s.className === "tl-mark")));
+});
+
+test("SD drains capped reads of a complete track without sleeping or polling again", async () => {
+  const { h, run } = await playback();
+  const ranges = [], waits = [];
+  Object.assign(h, require("../ui/sdfeed.js"), {
+    URL: { createObjectURL() { return "blob:mock"; }, revokeObjectURL() {} },
+    MediaSource: class {
+      readyState = "open";
+      addEventListener(_, fn) { fn(); }
+      addSourceBuffer() {
+        return { addEventListener(k, fn) { this[k] = fn; }, removeEventListener() {}, appendBuffer() { this.updateend(); } };
+      }
+      endOfStream() { h.ended = true; }
+    },
+    fetch: async (_, opts) => {
+      ranges.push(opts.headers.Range);
+      return { ok: true, arrayBuffer: () => new ArrayBuffer(2) };
+    },
+    setTimeout: (fn, ms) => { waits.push(ms); fn(); },
+    invoke: async () => { throw Error("unnecessary poll"); },
+  });
+  await run('feedSd(PB.cur, {done:true, tracks:[{path:"stream", bytes:6}]})');
+  assert.deepEqual(waits, []);
+  assert.deepEqual(ranges, ["bytes=0-5", "bytes=2-5", "bytes=4-5"]);
+  assert.equal(h.ended, true);
+});
+
+test("duration corrections remove a segment ending before the zoom window", async () => {
+  const { $, pb, run } = await playback();
+  run("setViewWindow(PB.cur.start + 500, MIN); renderTimeline()");
+  const segments = () => $("#tl-rows").children.flatMap(row => row.children[1].children).filter(s => s.className.startsWith("tl-seg"));
+  assert.equal(segments().length, 1);
+  run("video.duration = 0.25; video.onloadedmetadata()");
+  assert.equal(segments().length, 0);
+  assert.equal(pb.cur.end, pb.cur.start + 250);
+});
+
+test("replacing an SD clip during startup cancels its next progress request", async () => {
+  const { h, pb, run } = await playback();
+  const waits = [], calls = [];
+  pb.source = "sd";
+  Object.assign(h, require("../ui/sdfeed.js"), {
+    setTimeout(fn, ms) { waits.push(ms); pb.generation++; fn(); },
+    async invoke(cmd) { calls.push(cmd); return { key: "clip", tracks: [], done: false }; },
+  });
+  await run('openFile({ ...PB.cur, sd:true, sdId:1 }, 0, true)');
+  assert.deepEqual(waits, [50]);
+  assert.deepEqual(calls, ["sd_recording_start"]);
+});
 
 test("Clips select all is scoped to the camera and day, cancellable and independent of playback", async () => {
   const { $, h, pb, check, checks, all, del, calls, prompts, run } = await playback();
